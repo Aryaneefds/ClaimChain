@@ -1,0 +1,376 @@
+// ClaimChain Prisma Schema
+// =========================
+//
+// CRITICAL DESIGN PRINCIPLES:
+// 1. The `events` table is the SOLE source of truth
+// 2. All other tables are READ MODELS (projections) that can be rebuilt
+// 3. NO UPDATE or DELETE operations on the events table
+// 4. All timestamps are stored in UTC
+//
+// LEGAL SAFETY:
+// - This schema supports complete audit trails
+// - Every state change is recorded as an immutable event
+// - Provenance (who did what when) is always preserved
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// CORE EVENT STORE
+// =============================================================================
+//
+// This is the ONLY table that represents ground truth.
+// All other tables are derived projections that can be rebuilt from this table.
+//
+// INVARIANTS:
+// - INSERT only (no UPDATE, no DELETE)
+// - sequence_number is monotonically increasing per aggregate
+// - created_at is set by database trigger to prevent tampering
+// - payload contains the full event data as JSONB
+
+model Event {
+  // Primary identifier for this specific event
+  eventId        String   @id @default(uuid()) @map("event_id") @db.Uuid
+
+  // Identifies what kind of entity this event belongs to
+  // e.g., "claim", "source", "correction"
+  aggregateType  String   @map("aggregate_type") @db.VarChar(50)
+
+  // The unique ID of the aggregate this event belongs to
+  // All events for a single claim share the same aggregate_id
+  aggregateId    String   @map("aggregate_id") @db.Uuid
+
+  // The type of event - determines how payload is interpreted
+  // Valid values: ClaimCreated, ClaimClarified, CorrectionAdded,
+  //               CorrectionLinked, SourceUpdated
+  eventType      String   @map("event_type") @db.VarChar(100)
+
+  // Full event payload as JSONB
+  // Schema depends on eventType - validated at application layer
+  payload        Json     @db.JsonB
+
+  // Monotonically increasing sequence within an aggregate
+  // Enables ordering events and detecting conflicts
+  sequenceNumber Int      @map("sequence_number")
+
+  // When this event was recorded (UTC, set by database)
+  // NOT the same as when the claim was published
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  // Who created this event
+  // "admin" = human administrator
+  // "system" = automated process (future: scrapers, webhooks)
+  actorType      String   @map("actor_type") @db.VarChar(20)
+
+  // Reference to the admin who created this event (null for system actors)
+  actorId        String?  @map("actor_id") @db.Uuid
+
+  // Optional: content hash for integrity verification (phase-ready)
+  // SHA-256 hash of canonical payload representation
+  contentHash    String?  @map("content_hash") @db.VarChar(64)
+
+  // Indexes for efficient querying
+  @@index([aggregateType, aggregateId])
+  @@index([aggregateId, sequenceNumber])
+  @@index([eventType])
+  @@index([createdAt])
+  @@index([actorId])
+
+  // Ensure unique sequence per aggregate (prevents duplicate events)
+  @@unique([aggregateId, sequenceNumber])
+
+  @@map("events")
+}
+
+// =============================================================================
+// READ MODELS (PROJECTIONS)
+// =============================================================================
+//
+// IMPORTANT: These tables are DERIVED from the events table.
+// They exist for query performance only.
+// They can be DROPPED and REBUILT at any time from the event store.
+//
+// DO NOT treat these as source of truth.
+// DO NOT add data here that doesn't exist in events.
+
+model ClaimRead {
+  // Same as aggregate_id from ClaimCreated event
+  claimId       String   @id @map("claim_id") @db.Uuid
+
+  // Verbatim quote - MUST be exact, no paraphrasing
+  exactText     String   @map("exact_text") @db.Text
+
+  // Person who made the claim
+  speaker       String   @db.VarChar(255)
+
+  // Media outlet or platform name
+  sourceName    String   @map("source_name") @db.VarChar(255)
+
+  // Permanent URL to original claim (archived if possible)
+  sourceUrl     String   @map("source_url") @db.Text
+
+  // When the claim was originally published (UTC)
+  // This is different from createdAt (when we recorded it)
+  publishedAt   DateTime @map("published_at") @db.Timestamptz(6)
+
+  // Classification for filtering (no truth judgment)
+  // "factual" = verifiable statement
+  // "prediction" = future-oriented statement
+  // "opinion" = explicitly subjective statement
+  claimType     String   @map("claim_type") @db.VarChar(20)
+
+  // Topic tags for categorization
+  topicTags     String[] @map("topic_tags")
+
+  // When this read model was created
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  // When this read model was last updated from events
+  projectedAt   DateTime @default(now()) @map("projected_at") @db.Timestamptz(6)
+
+  // Last event sequence number that was projected
+  lastSequence  Int      @default(0) @map("last_sequence")
+
+  // Relations (for query convenience only)
+  corrections   CorrectionRead[]
+  metrics       ClaimMetrics?
+
+  @@index([speaker])
+  @@index([sourceName])
+  @@index([publishedAt])
+  @@index([claimType])
+
+  @@map("claim_reads")
+}
+
+model CorrectionRead {
+  // Unique ID for this correction
+  correctionId    String   @id @map("correction_id") @db.Uuid
+
+  // The claim this correction applies to
+  claimId         String   @map("claim_id") @db.Uuid
+
+  // The correction text or summary
+  correctionText  String   @map("correction_text") @db.Text
+
+  // URL to the correction (archived if possible)
+  correctionUrl   String   @map("correction_url") @db.Text
+
+  // Type of correction - NEUTRAL labels only
+  // "retraction" = full withdrawal of claim
+  // "clarification" = additional context added
+  // "update" = claim modified with acknowledgment
+  // "silent_edit" = claim modified without acknowledgment
+  correctionType  String   @map("correction_type") @db.VarChar(20)
+
+  // When the correction was published (UTC)
+  publishedAt     DateTime @map("published_at") @db.Timestamptz(6)
+
+  // When this read model was created
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  // Relation to parent claim
+  claim           ClaimRead @relation(fields: [claimId], references: [claimId])
+
+  @@index([claimId])
+  @@index([correctionType])
+  @@index([publishedAt])
+
+  @@map("correction_reads")
+}
+
+model ClaimMetrics {
+  // Same as claim_id
+  claimId                String   @id @map("claim_id") @db.Uuid
+
+  // Whether any correction has been linked
+  wasCorrected           Boolean  @default(false) @map("was_corrected")
+
+  // Hours between claim publication and first correction
+  // NULL if not corrected
+  timeToCorrectionHours  Int?     @map("time_to_correction_hours")
+
+  // Visibility of the correction relative to original claim
+  // Based on correction placement, prominence, etc.
+  // "high" = prominently displayed correction
+  // "medium" = correction exists but less visible
+  // "low" = buried or silent edit
+  correctionVisibility   String?  @map("correction_visibility") @db.VarChar(20)
+
+  // Relation to parent claim
+  claim                  ClaimRead @relation(fields: [claimId], references: [claimId])
+
+  // When metrics were last computed
+  computedAt             DateTime @default(now()) @map("computed_at") @db.Timestamptz(6)
+
+  @@map("claim_metrics")
+}
+
+// =============================================================================
+// ADMIN AUTHENTICATION
+// =============================================================================
+//
+// Admin users who can submit claims and corrections.
+// Password is bcrypt hashed.
+// Admin actions are recorded in the event store.
+
+model Admin {
+  adminId       String   @id @default(uuid()) @map("admin_id") @db.Uuid
+
+  // Email for login - must be unique
+  email         String   @unique @db.VarChar(255)
+
+  // bcrypt hashed password
+  passwordHash  String   @map("password_hash") @db.VarChar(255)
+
+  // Display name for audit purposes
+  displayName   String   @map("display_name") @db.VarChar(255)
+
+  // Whether this admin can perform actions
+  isActive      Boolean  @default(true) @map("is_active")
+
+  // When this admin was created
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  // Last login timestamp
+  lastLoginAt   DateTime? @map("last_login_at") @db.Timestamptz(6)
+
+  @@map("admins")
+}
+
+// =============================================================================
+// PROJECTION METADATA
+// =============================================================================
+//
+// Tracks the last projected event for each read model.
+// Used for incremental projection updates and full rebuilds.
+
+model ProjectionCheckpoint {
+  // Name of the projection (e.g., "claim_reads", "correction_reads")
+  projectionName String   @id @map("projection_name") @db.VarChar(100)
+
+  // Last event_id that was successfully projected
+  lastEventId    String?  @map("last_event_id") @db.Uuid
+
+  // Timestamp of last projection run
+  lastRunAt      DateTime @default(now()) @map("last_run_at") @db.Timestamptz(6)
+
+  // Status of the projection
+  status         String   @default("healthy") @db.VarChar(20)
+
+  @@map("projection_checkpoints")
+}
+
+// =============================================================================
+// SOURCE ARCHIVES
+// =============================================================================
+//
+// Stores archived copies of source URLs.
+// This is CRITICAL for legal safety - sources may disappear or change.
+//
+// IMMUTABILITY: Archives are write-once, read-many.
+// Once created, an archive cannot be modified.
+//
+// NOTE: For MVP, HTML is stored directly in PostgreSQL.
+// For production, consider migrating to object storage (S3).
+
+model SourceArchive {
+  // Unique identifier for this archive
+  archiveId         String   @id @default(uuid()) @map("archive_id") @db.Uuid
+
+  // The URL that was archived
+  sourceUrl         String   @map("source_url") @db.Text
+
+  // What this archive is for (claim source or correction source)
+  archiveType       String   @map("archive_type") @db.VarChar(20)  // "claim_source" | "correction_source"
+
+  // Reference to the claim or correction this archive belongs to
+  referenceId       String   @map("reference_id") @db.Uuid
+
+  // When the archive was captured (UTC)
+  archivedAt        DateTime @default(now()) @map("archived_at") @db.Timestamptz(6)
+
+  // HTTP response metadata
+  httpStatus        Int      @map("http_status")
+  contentType       String?  @map("content_type") @db.VarChar(255)
+  contentLength     Int?     @map("content_length")
+
+  // The raw HTML content (compressed with gzip if large)
+  // For MVP, stored directly. For production, use object storage reference.
+  rawHtml           Bytes    @map("raw_html")
+
+  // SHA-256 hash of the raw HTML for integrity verification
+  contentHash       String   @map("content_hash") @db.VarChar(64)
+
+  // Extracted metadata
+  pageTitle         String?  @map("page_title") @db.Text
+  extractedText     String?  @map("extracted_text") @db.Text
+
+  // Optional screenshot (PNG bytes)
+  screenshot        Bytes?   @map("screenshot")
+  screenshotHash    String?  @map("screenshot_hash") @db.VarChar(64)
+
+  // Archive status
+  status            String   @map("status") @db.VarChar(20)  // "success" | "failed" | "pending"
+  failureReason     String?  @map("failure_reason") @db.Text
+
+  // Response headers (stored as JSON for debugging)
+  responseHeaders   Json?    @map("response_headers") @db.JsonB
+
+  @@index([sourceUrl])
+  @@index([referenceId])
+  @@index([archiveType, referenceId])
+  @@index([archivedAt])
+  @@index([status])
+
+  @@map("source_archives")
+}
+
+// =============================================================================
+// ARCHIVE QUEUE
+// =============================================================================
+//
+// Queue for pending archive jobs.
+// Used for async archiving when source fetch is slow.
+
+model ArchiveJob {
+  // Job identifier
+  jobId           String   @id @default(uuid()) @map("job_id") @db.Uuid
+
+  // URL to archive
+  sourceUrl       String   @map("source_url") @db.Text
+
+  // What this archive is for
+  archiveType     String   @map("archive_type") @db.VarChar(20)
+  referenceId     String   @map("reference_id") @db.Uuid
+
+  // Job status
+  status          String   @default("pending") @map("status") @db.VarChar(20)  // "pending" | "processing" | "completed" | "failed"
+
+  // Retry tracking
+  attempts        Int      @default(0)
+  maxAttempts     Int      @default(3) @map("max_attempts")
+  lastAttemptAt   DateTime? @map("last_attempt_at") @db.Timestamptz(6)
+  nextAttemptAt   DateTime? @map("next_attempt_at") @db.Timestamptz(6)
+
+  // Error tracking
+  lastError       String?  @map("last_error") @db.Text
+
+  // Timestamps
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  completedAt     DateTime? @map("completed_at") @db.Timestamptz(6)
+
+  // Result (if completed)
+  archiveId       String?  @map("archive_id") @db.Uuid
+
+  @@index([status, nextAttemptAt])
+  @@index([referenceId])
+
+  @@map("archive_jobs")
+}
