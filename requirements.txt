@@ -1,0 +1,6 @@
+# LLM + embeddings (OpenAI-compatible; offline stub when unset)
+openai>=1.0
+# Vector search — optional. Harness auto-falls-back to TF-IDF without it.
+pinecone>=5.0
+# Local env loading (optional convenience)
+python-dotenv>=1.0

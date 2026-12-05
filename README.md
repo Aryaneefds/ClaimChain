@@ -1,243 +1,43 @@
-# ClaimChain - Immutable Media Claim Archive
+JobOps Agent Harness
 
-A public, immutable, timestamped archive of media claims and their corrections.
+JobOps architecture
 
-## Core Principles
+AI-intern job application harness: agent loop + layered memory (skills, semantic RAG, episodic SQLite) + LLMOps eval/observe/diagnose gate with auto-retry.
 
-**This system does NOT judge truth. It ONLY records:**
-- What was said
-- When it was said
-- Where it was said
-- What later changed
+    ① Cron fires 09:00 IST (dry-run only) → ② input guardrails strip secrets/injections → ③ working memory assembles context: skills always injected + TF-IDF RAG top-k over facts + SQLite recency episodes/chat → ④ agent loop calls apify/gmail tools until final answer → ⑤ output guardrails verify sends → ⑥ LLMOps judges every run; failures are diagnosed, hint-patched, and re-traced automatically before anything reaches an inbox.
 
-## Quick Start
+Layout
 
-### Prerequisites
+    core/agent.py — agent loop (LLM <-> tools), guardrails in/out
+    core/llm.py — LLM client (OpenAI-compatible; set OPENAI_API_KEY)
+    core/memory/ — working memory assembler
+        working_memory.py — assembles system prompt + history + skills + RAG + episodic context
+        rag.py — HybridRAG: Pinecone vector search first, TF-IDF fallback over data/facts.md
+        pinecone_store.py — Pinecone vector store (env-driven, optional dep; offline-safe)
+        episodic.py — SQLite episodic memory (events, past runs, chat history) w/ recency SQL
+        skills.py — procedural memory loader from skills/*.md
+    tools/registry.py — apify (job search) + gmail (send via himalaya) tools
+    core/llmops.py — eval (LLM-judge rubric) -> observe (metrics JSONL) -> diagnose -> gate -> re-run
+    run.py — CLI entry: python3 run.py --prompt "..." [--dry-run] [--max-retries N] or python3 run.py --chat
+    chat.py — interactive chat + harness REPL (persistent history, LLMOps gate per turn, /help)
+    scripts/reindex_pinecone.py — upsert data/facts.md chunks into Pinecone
+    cron.sh / cron job — daily scheduled run (dry-run by default)
+    data/jobs.db — episodic store; data/metrics.jsonl — observations
 
-- Node.js 18+
-- PostgreSQL 14+
-- pnpm/npm/yarn
+Memory layers
+Layer 	Type 	Store 	Retrieval
+skills 	procedural 	skills/*.md 	always injected
+semantic RAG 	facts 	Pinecone vectors (fallback: TF-IDF over data/facts.md) 	vector top-k vs prompt
+episodic 	events/past chats 	SQLite 	SQL ORDER BY recency LIMIT n
+Chat + harness
 
-### Backend Setup
+python3 chat.py (or python3 run.py --chat) starts a persistent REPL over the same harness: guardrails + skills + HybridRAG + SQLite history + tools + LLMOps gate on every turn. Commands: /dry, /send, /retries N, /stats, /history [N], /reindex, /quit. Single-shot CLI (--prompt) is unchanged.
+Pinecone vector search
 
-```bash
-cd backend
+Set PINECONE_API_KEY (+ embedding key OPENAI_API_KEY) and install pip install -r requirements.txt, then python3 scripts/reindex_pinecone.py to index data/facts.md. Without keys/packages the harness logs RAG backend: tfidf (fallback: ...) and runs exactly as before — Pinecone is purely additive. See .env.example.
+LLMOps gate
 
-# Install dependencies
-npm install
+Each run: judge scores reply on rubric (relevance, tool-use sanity, no hallucinated jobs, safety). Pass >= threshold -> deliver. Fail -> diagnose (judge returns failure reasons) -> patch hint appended to retry prompt -> re-run up to --max-retries. All runs logged to data/metrics.jsonl.
+Safety
 
-# Copy environment file and configure
-cp .env.example .env
-# Edit .env with your database credentials
-
-# Generate Prisma client
-npm run db:generate
-
-# Run database migrations
-npm run db:migrate
-
-# Apply immutability triggers (CRITICAL)
-npm run db:apply-triggers
-
-# Seed admin user
-npm run db:seed
-
-# Start development server
-npm run dev
-```
-
-### Frontend Setup
-
-```bash
-cd frontend
-
-# Install dependencies
-npm install
-
-# Start development server
-npm run dev
-```
-
-### Default Admin Credentials
-
-- Email: `admin@claimchain.local`
-- Password: `changeme123`
-
-**CHANGE THESE IN PRODUCTION!**
-
-## Architecture Overview
-
-```
-┌─────────────────┐     ┌─────────────────┐
-│  Public Users   │     │  Admin Users    │
-│  (Read-Only)    │     │  (Authenticated)│
-└────────┬────────┘     └────────┬────────┘
-         │                       │
-         ▼                       ▼
-┌─────────────────────────────────────────┐
-│         Express.js API Gateway          │
-└─────────────────────────────────────────┘
-                    │
-    ┌───────────────┼───────────────┐
-    ▼               ▼               ▼
-┌─────────┐  ┌─────────────┐  ┌───────────┐
-│ Query   │  │   Command   │  │ Projection│
-│ Service │  │   Service   │  │  Service  │
-└────┬────┘  └──────┬──────┘  └─────┬─────┘
-     │              │               │
-     │              ▼               │
-     │   ┌──────────────────┐       │
-     │   │   EVENT STORE    │       │
-     │   │   (PostgreSQL)   │◄──────┘
-     │   │                  │
-     │   │  🔒 IMMUTABLE    │
-     │   │  🚫 No UPDATE    │
-     │   │  🚫 No DELETE    │
-     │   └──────────────────┘
-     │
-     ▼
-┌─────────────────────────────────────────┐
-│           READ MODELS                   │
-│  (Derived projections, rebuildable)    │
-└─────────────────────────────────────────┘
-```
-
-## API Endpoints
-
-### Public (Read-Only)
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/claims` | List all claims with pagination |
-| GET | `/claims/:id` | Get claim by ID |
-| GET | `/claims/:id/timeline` | Get claim event timeline |
-| GET | `/sources` | List all sources |
-| GET | `/sources/:name/stats` | Get source statistics |
-
-### Admin (Authenticated)
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/admin/claims` | Create new claim |
-| POST | `/admin/corrections` | Add correction |
-| POST | `/admin/claims/:id/link-correction` | Link correction to claim |
-| GET | `/admin/events` | View event log |
-
-### Auth
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/auth/login` | Admin login |
-| GET | `/auth/verify` | Verify JWT token |
-
-## Event Types
-
-| Event Type | Description |
-|------------|-------------|
-| `ClaimCreated` | New claim recorded |
-| `ClaimClarified` | Archival note added |
-| `CorrectionAdded` | New correction recorded |
-| `CorrectionLinked` | Correction linked to claim |
-| `SourceUpdated` | Source metadata updated |
-
-## Data Model
-
-### Event Store (Source of Truth)
-
-```
-events
-├── event_id (UUID, PK)
-├── aggregate_type (claim, correction, source)
-├── aggregate_id (UUID)
-├── event_type
-├── payload (JSONB)
-├── sequence_number
-├── created_at (UTC, set by trigger)
-├── actor_type (admin, system)
-├── actor_id
-└── content_hash (SHA-256)
-```
-
-### Read Models (Projections)
-
-- `claim_reads` - Materialized claim data
-- `correction_reads` - Materialized correction data
-- `claim_metrics` - Computed statistics
-
-## Immutability Enforcement
-
-Immutability is enforced at the **database level** with PostgreSQL triggers:
-
-```sql
--- Prevents all UPDATE operations
-CREATE TRIGGER events_prevent_update
-    BEFORE UPDATE ON events
-    FOR EACH ROW
-    EXECUTE FUNCTION prevent_event_update();
-
--- Prevents all DELETE operations
-CREATE TRIGGER events_prevent_delete
-    BEFORE DELETE ON events
-    FOR EACH ROW
-    EXECUTE FUNCTION prevent_event_delete();
-
--- Forces created_at to server time
-CREATE TRIGGER events_enforce_timestamp
-    BEFORE INSERT ON events
-    FOR EACH ROW
-    EXECUTE FUNCTION enforce_event_timestamp();
-```
-
-## Projection Rebuilding
-
-Read models can be rebuilt from the event store at any time:
-
-```bash
-npm run projection:rebuild
-```
-
-This is useful for:
-- Fixing data inconsistencies
-- Applying projection logic changes
-- Disaster recovery
-
-## Legal Safety Labels
-
-This system uses **neutral, non-editorial language** only:
-
-| Use | Don't Use |
-|-----|-----------|
-| "Original claim" | "False claim" |
-| "Later correction" | "Lie exposed" |
-| "Editor's note added" | "Debunked" |
-| "Correction recorded" | "Error caught" |
-
-## Production Deployment Checklist
-
-- [ ] Change default admin password
-- [ ] Set strong JWT_SECRET (32+ characters)
-- [ ] Configure CORS_ORIGIN for your domain
-- [ ] Enable HTTPS
-- [ ] Set up database backups
-- [ ] Apply immutability triggers
-- [ ] Review rate limiting settings
-- [ ] Set up monitoring/alerting
-- [ ] Configure log aggregation
-
-## Documentation
-
-Detailed documentation is available in the `/docs` directory:
-
-| Document | Description |
-|----------|-------------|
-| [Event Sourcing Architecture](./docs/EVENT_SOURCING.md) | Core architecture, event store design, projections |
-| [Claim & Correction Recording](./docs/CLAIM_CORRECTION_RECORDING.md) | How claims and corrections are recorded |
-| [Public Pages](./docs/PUBLIC_PAGES.md) | Read-only public claim pages |
-| [Timeline & Diff Views](./docs/TIMELINE_DIFF_VIEWS.md) | Event timeline and text comparison features |
-| [Source Statistics](./docs/SOURCE_STATISTICS.md) | Aggregate statistics by media source |
-| [Authentication Flow](./docs/AUTH_FLOW.md) | Admin authentication and JWT flow |
-| [MVP Limitations](./docs/MVP_LIMITATIONS.md) | Known limitations and future roadmap |
-
-## License
-
-MIT
+--dry-run (default for cron): gmail tool returns a preview instead of sending. Real sends need explicit flag.
